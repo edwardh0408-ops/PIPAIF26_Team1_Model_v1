@@ -2,9 +2,22 @@
 
 v2 differs from v1 in four ways:
 - Target: binary bad_debt (insolvency or compulsory strike-off)
-- Family: gradient-boosted trees (XGBoost, 500 trees of depth 2) instead of one depth-12 tree.
+- Family: gradient-boosted trees (XGBoost, 500 trees of depth 2; depth 3 since PRD-10) instead of one depth-12 tree.
 - Features: engineered snapshot signals; company-grouped splits so a company is never on both sides
 - Decision: ask for upfront payment when P(bad debt) > 1/3
+
+PRD-10 adds 9 point-in-time features from the filed accounts (outputs/accounts_values.csv,
+built by parse_accounts.py) and uses max_depth=3 (chosen by CV on the 159 training companies;
+see compare_accounts.py). A snapshot uses only the most recent parsed accounts whose FILING
+date is <= as_of_date. With slog(x) = sign(x) * log1p(|x|), CL = current_assets - net_current_assets:
+- has_financials: 1 if that accounts row has net_assets or current_assets, else 0
+- slog_net_assets: slog(net_assets); negative_net_assets: 1 if net_assets < 0
+- slog_net_current_assets: slog(net_current_assets); slog_cash: slog(cash)
+- current_ratio: current_assets / CL, only when CL > 0, clipped to [0, 10], else 0
+- cash_to_current_liabilities: cash / CL, only when CL > 0, clipped to [0, 10], else 0
+- net_assets_change: slog(net_assets) - slog(prior_net_assets) when both exist, else 0
+- employees: min(employees, 50)
+Missing values -> 0.
 
 Exports outputs/v2_model.json: the fitted boosted trees as plain data, for the app.
 
@@ -14,6 +27,7 @@ Run: python train_v2.py
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -58,6 +72,8 @@ XGB = dict(
     n_jobs=1,
     verbosity=0,
 )
+XGB_V2A = {**XGB, "max_depth": 3}  # PRD-10 model (c)
+ACCOUNTS_CSV = OUT_DIR / "accounts_values.csv"
 
 FEATURES = [
     "log_age",
@@ -133,6 +149,80 @@ def build_features(d: pd.DataFrame) -> pd.DataFrame:
     return out[FEATURES].astype(float)
 
 
+ACCOUNT_FEATURES = [
+    "has_financials",
+    "slog_net_assets",
+    "negative_net_assets",
+    "slog_net_current_assets",
+    "current_ratio",
+    "slog_cash",
+    "cash_to_current_liabilities",
+    "net_assets_change",
+    "employees",
+]
+FEATURES_V2A = FEATURES + ACCOUNT_FEATURES
+
+
+def slog(x: float) -> float:
+    return math.copysign(math.log1p(abs(x)), x)
+
+
+def _present(x) -> bool:
+    return x is not None and not (isinstance(x, float) and math.isnan(x))
+
+
+def account_row_features(r: dict | None) -> list[float]:
+    """The 9 accounts features from one accounts row (None = no accounts filed yet)."""
+    r = r or {}
+    na, ca, nca = r.get("net_assets"), r.get("current_assets"), r.get("net_current_assets")
+    cash, emp, prior = r.get("cash"), r.get("employees"), r.get("prior_net_assets")
+    cl = (ca - nca) if (_present(ca) and _present(nca)) else None
+    return [
+        1.0 if (_present(na) or _present(ca)) else 0.0,
+        slog(na) if _present(na) else 0.0,
+        1.0 if _present(na) and na < 0 else 0.0,
+        slog(nca) if _present(nca) else 0.0,
+        min(max(ca / cl, 0.0), 10.0) if cl is not None and cl > 0 else 0.0,
+        slog(cash) if _present(cash) else 0.0,
+        min(max(cash / cl, 0.0), 10.0) if cl is not None and cl > 0 and _present(cash) else 0.0,
+        slog(na) - slog(prior) if _present(na) and _present(prior) else 0.0,
+        min(emp, 50.0) if _present(emp) else 0.0,
+    ]
+
+
+def build_account_features(frame: pd.DataFrame, accounts: pd.DataFrame) -> pd.DataFrame:
+    """Point in time: latest accounts with filed_on <= as_of_date (never made_up_date)."""
+    acc = accounts.copy()
+    acc["company_number"] = acc["company_number"].astype(str)
+    acc["filed_on"] = pd.to_datetime(acc["filed_on"])
+    acc["made_up_date"] = pd.to_datetime(acc["made_up_date"], errors="coerce")
+    acc = acc.sort_values(["company_number", "filed_on", "made_up_date"])
+    value_cols = [c for c in acc.columns
+                  if c not in ("company_number", "transaction_id", "filed_on", "made_up_date")]
+    by_company = {c: g for c, g in acc.groupby("company_number")}
+    rows = []
+    for company, as_of in zip(frame["company_number"].astype(str), pd.to_datetime(frame["as_of_date"])):
+        g = by_company.get(company)
+        chosen = None
+        if g is not None:
+            avail = g[g["filed_on"] <= as_of]
+            if len(avail):
+                last = avail.iloc[-1]
+                chosen = {k: (None if pd.isna(last[k]) else float(last[k])) for k in value_cols}
+        rows.append(account_row_features(chosen))
+    return pd.DataFrame(rows, columns=ACCOUNT_FEATURES, index=frame.index)
+
+
+def add_account_features(frame: pd.DataFrame) -> pd.DataFrame:
+    accounts = pd.read_csv(ACCOUNTS_CSV, dtype={"company_number": str, "transaction_id": str})
+    return pd.concat([frame, build_account_features(frame, accounts)], axis=1)
+
+
+def build_features_v2a(d: pd.DataFrame) -> pd.DataFrame:
+    """The 24 filing features followed by the 9 accounts features (FEATURES_V2A order)."""
+    return pd.concat([build_features(d), d[ACCOUNT_FEATURES].astype(float)], axis=1)[FEATURES_V2A]
+
+
 def money(bad, flag) -> dict:
     bad = np.asarray(bad).astype(bool)
     flag = np.asarray(flag).astype(bool)
@@ -174,11 +264,11 @@ def v1_flags(model, rows: pd.DataFrame) -> np.ndarray:
 
 
 def fit_v2(train: pd.DataFrame) -> XGBClassifier:
-    return XGBClassifier(**XGB).fit(build_features(train), train["bad_debt"])
+    return XGBClassifier(**XGB_V2A).fit(build_features_v2a(train), train["bad_debt"])
 
 
 def v2_proba(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
-    return model.predict_proba(build_features(rows))[:, 1]
+    return model.predict_proba(build_features_v2a(rows))[:, 1]
 
 
 def v2_flags(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
@@ -421,14 +511,14 @@ def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict
                 "value": value,
             }
         )
-    features = build_features(frame)
+    features = build_features_v2a(frame)
     probs = model.predict_proba(features)[:, 1]
     expected_margin = base_margin + sum(t["value"][0] for t in trees)
     payload = {
         "model": "RedFlag v2 gradient-boosted trees (XGBoost)",
         "kind": "boosted",
         "target": "chance the company ends in insolvency or compulsory strike-off",
-        "features": FEATURES,
+        "features": FEATURES_V2A,
         "split_rule": "go left when float32(value) < threshold",
         "base_margin": base_margin,
         "average_probability": float(1 / (1 + np.exp(-expected_margin))),
@@ -456,7 +546,7 @@ def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict
 
 
 def main() -> None:
-    frame = load_frame(DATA_ZIP).reset_index(drop=True)
+    frame = add_account_features(load_frame(DATA_ZIP).reset_index(drop=True))
     frame["bad_debt"] = (
         frame["final_outcome"].isin({"insolvency", "compulsory_strike_off"}).astype(int)
     )
