@@ -1,0 +1,198 @@
+{
+  "assumptions": {
+    "bad_debt": [
+      "compulsory_strike_off",
+      "insolvency"
+    ],
+    "LOSS_GBP": 9000.0,
+    "FALSE_ALARM_GBP": 4500.0,
+    "THRESHOLD": 0.3333333333333333,
+    "baseline": "always offer 60-day terms"
+  },
+  "forest_settings": {
+    "n_estimators": 100,
+    "max_depth": 4,
+    "min_samples_leaf": 10,
+    "random_state": 0
+  },
+  "held_out_69_companies": {
+    "train_companies": 159,
+    "test_companies": 69,
+    "test_snapshots": 230,
+    "baseline": {
+      "customers": 230,
+      "bad_debts": 87,
+      "caught": 0,
+      "missed": 87,
+      "false_alarms": 0,
+      "flagged_share": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "accuracy": 0.6217391304347826,
+      "cost_gbp": 783000.0,
+      "baseline_cost_gbp": 783000.0,
+      "saving_per_customer_gbp": 0.0
+    },
+    "v1": {
+      "customers": 230,
+      "bad_debts": 87,
+      "caught": 44,
+      "missed": 43,
+      "false_alarms": 41,
+      "flagged_share": 0.3695652173913043,
+      "precision": 0.5176470588235295,
+      "recall": 0.5057471264367817,
+      "accuracy": 0.6347826086956522,
+      "cost_gbp": 571500.0,
+      "baseline_cost_gbp": 783000.0,
+      "saving_per_customer_gbp": 919.5652173913044
+    },
+    "v2": {
+      "customers": 230,
+      "bad_debts": 87,
+      "caught": 50,
+      "missed": 37,
+      "false_alarms": 52,
+      "flagged_share": 0.4434782608695652,
+      "precision": 0.49019607843137253,
+      "recall": 0.5747126436781609,
+      "accuracy": 0.6130434782608696,
+      "cost_gbp": 567000.0,
+      "baseline_cost_gbp": 783000.0,
+      "saving_per_customer_gbp": 939.1304347826087
+    },
+    "v2_auc": 0.6659030624547866
+  },
+  "repeated_grouped_cv": {
+    "design": "5 repeats \u00d7 StratifiedGroupKFold(n_splits=5), company-grouped, stratified on final_outcome",
+    "baseline": {
+      "caught": {
+        "mean": 0.0,
+        "sd": 0.0
+      },
+      "missed": {
+        "mean": 272.0,
+        "sd": 0.0
+      },
+      "false_alarms": {
+        "mean": 0.0,
+        "sd": 0.0
+      },
+      "flagged_share": {
+        "mean": 0.0,
+        "sd": 0.0
+      },
+      "precision": {
+        "mean": 0.0,
+        "sd": 0.0
+      },
+      "recall": {
+        "mean": 0.0,
+        "sd": 0.0
+      },
+      "accuracy": {
+        "mean": 0.6358768406961178,
+        "sd": 0.0
+      },
+      "saving_per_customer_gbp": {
+        "mean": 0.0,
+        "sd": 0.0
+      }
+    },
+    "v1": {
+      "caught": {
+        "mean": 141.2,
+        "sd": 10.796295661012623
+      },
+      "missed": {
+        "mean": 130.8,
+        "sd": 10.796295661012623
+      },
+      "false_alarms": {
+        "mean": 149.6,
+        "sd": 23.58474082961269
+      },
+      "flagged_share": {
+        "mean": 0.38929049531459164,
+        "sd": 0.036577309468140425
+      },
+      "precision": {
+        "mean": 0.48815223530771606,
+        "sd": 0.04281839752573008
+      },
+      "recall": {
+        "mean": 0.5191176470588236,
+        "sd": 0.03969226345960524
+      },
+      "accuracy": {
+        "mean": 0.6246318607764391,
+        "sd": 0.032764784023086156
+      },
+      "saving_per_customer_gbp": {
+        "mean": 800.0,
+        "sd": 178.19110111064455
+      }
+    },
+    "v2": {
+      "caught": {
+        "mean": 213.6,
+        "sd": 6.770524351924304
+      },
+      "missed": {
+        "mean": 58.4,
+        "sd": 6.770524351924302
+      },
+      "false_alarms": {
+        "mean": 258.6,
+        "sd": 4.882622246293481
+      },
+      "flagged_share": {
+        "mean": 0.6321285140562249,
+        "sd": 0.015459384239091904
+      },
+      "precision": {
+        "mean": 0.4522727940829858,
+        "sd": 0.0035869205480742994
+      },
+      "recall": {
+        "mean": 0.7852941176470589,
+        "sd": 0.024891633646780535
+      },
+      "accuracy": {
+        "mean": 0.5756358768406962,
+        "sd": 0.0032791027346494974
+      },
+      "saving_per_customer_gbp": {
+        "mean": 1015.6626506024097,
+        "sd": 53.82724796069557
+      }
+    },
+    "v2_auc": {
+      "mean": 0.7124140866873065,
+      "sd": 0.009604973888165681
+    }
+  },
+  "drift": [
+    {
+      "year": "2023",
+      "bad_debt_rate": 0.41333333333333333,
+      "frozen_2021_22_saving_per_customer_gbp": 1530.0,
+      "retrained_saving_per_customer_gbp": 1530.0,
+      "retrained_recalibrated_saving_per_customer_gbp": 1500.0
+    },
+    {
+      "year": "2024",
+      "bad_debt_rate": 0.2537313432835821,
+      "frozen_2021_22_saving_per_customer_gbp": -302.23880597014926,
+      "retrained_saving_per_customer_gbp": 0.0,
+      "retrained_recalibrated_saving_per_customer_gbp": 235.07462686567163
+    },
+    {
+      "year": "2025",
+      "bad_debt_rate": 0.15966386554621848,
+      "frozen_2021_22_saving_per_customer_gbp": -1701.6806722689075,
+      "retrained_saving_per_customer_gbp": -529.4117647058823,
+      "retrained_recalibrated_saving_per_customer_gbp": 264.70588235294116
+    }
+  ]
+}
