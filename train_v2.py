@@ -1,9 +1,12 @@
-"""Model v2: binary bad-debt random forest with company-grouped validation.
+"""Model v2: binary bad-debt XGBoost with company-grouped validation.
 
-v2 differs from v1 in four ways: binary bad_debt target (insolvency or
-compulsory strike-off), a depth-4 random forest of 100 trees, engineered
-snapshot features, and company-grouped splits so a company is never on both
-sides. Decision: ask for upfront payment when P(bad debt) > 1/3.
+v2 differs from v1 in four ways:
+- Target: binary bad_debt (insolvency or compulsory strike-off)
+- Family: gradient-boosted trees (XGBoost, 500 trees of depth 2) instead of one depth-12 tree.
+- Features: engineered snapshot signals; company-grouped splits so a company is never on both sides
+- Decision: ask for upfront payment when P(bad debt) > 1/3
+
+Exports outputs/v2_model.json: the fitted boosted trees as plain data, for the app.
 
 Run: python train_v2.py
 """
@@ -19,9 +22,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+from xgboost import XGBClassifier
 
 from train_decision_tree_v1 import (
     CATEGORICAL,
@@ -44,7 +47,17 @@ BAD_DEBT = {"insolvency", "compulsory_strike_off"}
 LOSS_GBP = 9000.0
 FALSE_ALARM_GBP = 0.30 * 15000.0
 THRESHOLD = FALSE_ALARM_GBP / (LOSS_GBP + FALSE_ALARM_GBP)
-FOREST = dict(n_estimators=100, max_depth=4, min_samples_leaf=10, random_state=0)
+XGB = dict(
+    n_estimators=500,
+    max_depth=2,
+    learning_rate=0.02,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    min_child_weight=3,
+    random_state=0,
+    n_jobs=1,
+    verbosity=0,
+)
 
 FEATURES = [
     "log_age",
@@ -160,17 +173,15 @@ def v1_flags(model, rows: pd.DataFrame) -> np.ndarray:
     return model.predict(rows[NUMERIC + CATEGORICAL]) != "active"
 
 
-def fit_v2(train: pd.DataFrame) -> RandomForestClassifier:
-    return RandomForestClassifier(**FOREST, n_jobs=-1).fit(
-        build_features(train), train["bad_debt"]
-    )
+def fit_v2(train: pd.DataFrame) -> XGBClassifier:
+    return XGBClassifier(**XGB).fit(build_features(train), train["bad_debt"])
 
 
-def v2_proba(model: RandomForestClassifier, rows: pd.DataFrame) -> np.ndarray:
+def v2_proba(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
     return model.predict_proba(build_features(rows))[:, 1]
 
 
-def v2_flags(model: RandomForestClassifier, rows: pd.DataFrame) -> np.ndarray:
+def v2_flags(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
     return v2_proba(model, rows) >= THRESHOLD
 
 
@@ -311,7 +322,7 @@ def drift_check(frame: pd.DataFrame) -> list[dict]:
 
 
 def draw_chart(held_out: dict, cv: dict, path: Path) -> None:
-    labels = ["Always offer 60-day terms", "v1 tree", "v2 forest"]
+    labels = ["Always offer 60-day terms", "v1 tree", "v2 XGBoost"]
     held = [
         held_out["baseline"]["saving_per_customer_gbp"],
         held_out["v1"]["saving_per_customer_gbp"],
@@ -372,57 +383,76 @@ def draw_chart(held_out: dict, cv: dict, path: Path) -> None:
     plt.close(fig)
 
 
-def export_tree(est) -> dict:
-    tree = est.tree_
-    feature = [int(f) if f >= 0 else -1 for f in tree.feature]
-    threshold = [round(float(t), 6) for t in tree.threshold]
-    left = [int(i) for i in tree.children_left]
-    right = [int(i) for i in tree.children_right]
-    counts = tree.value[:, 0, :]
-    share = counts[:, 1] / counts.sum(axis=1)
-    value = [round(float(v), 6) for v in share]
-    return {
-        "feature": feature,
-        "threshold": threshold,
-        "left": left,
-        "right": right,
-        "value": value,
-    }
+def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict) -> None:
+    """Write the boosted trees as plain arrays for the app.
 
+    Each tree: feature index per node (-1 = leaf), threshold, left, right, and value.
+    A company goes LEFT when its feature value (as a 32-bit float) is < threshold.
+    Leaf value = that tree's score (log-odds). Inner-node value = the hessian-weighted
+    average of its children, so the app can credit each split to its feature.
+    Probability = sigmoid(base_margin + sum of the leaf values reached).
+    """
+    booster = model.get_booster()
+    raw = json.loads(booster.save_raw("json").decode())
+    base_score = float(raw["learner"]["learner_model_param"]["base_score"].strip("[]"))
+    base_margin = float(np.log(base_score / (1 - base_score)))
+    trees = []
+    for t in raw["learner"]["gradient_booster"]["model"]["trees"]:
+        left, right = t["left_children"], t["right_children"]
+        cond, hess = t["split_conditions"], t["sum_hessian"]
+        value = [0.0] * len(left)
 
-def export_model(frame: pd.DataFrame, cv: dict) -> dict:
-    model = fit_v2(frame)
-    features = build_features(frame)
-    proba = model.predict_proba(features)[:, 1]
-    band_cutoffs = [float(q) for q in np.quantile(proba, [0.2, 0.4, 0.6, 0.8])]
-    check_rows = []
-    for idx in range(0, len(frame), 75):
-        check_rows.append(
+        def fill(node):
+            if left[node] == -1:
+                value[node] = float(cond[node])
+            else:
+                fill(left[node])
+                fill(right[node])
+                hl, hr = hess[left[node]], hess[right[node]]
+                value[node] = (hl * value[left[node]] + hr * value[right[node]]) / (hl + hr)
+
+        fill(0)
+        trees.append(
             {
-                "features": [round(float(v), 6) for v in features.iloc[idx].tolist()],
-                "probability": float(proba[idx]),
+                "feature": [-1 if left[i] == -1 else int(t["split_indices"][i]) for i in range(len(left))],
+                "threshold": [0.0 if left[i] == -1 else float(np.float32(cond[i])) for i in range(len(left))],
+                "left": left,
+                "right": right,
+                "value": value,
             }
         )
-    return {
-        "model": "RedFlag v2 random forest",
+    features = build_features(frame)
+    probs = model.predict_proba(features)[:, 1]
+    expected_margin = base_margin + sum(t["value"][0] for t in trees)
+    payload = {
+        "model": "RedFlag v2 gradient-boosted trees (XGBoost)",
+        "kind": "boosted",
         "target": "chance the company ends in insolvency or compulsory strike-off",
-        "features": list(FEATURES),
-        "threshold_default": float(THRESHOLD),
-        "band_cutoffs": band_cutoffs,
+        "features": FEATURES,
+        "split_rule": "go left when float32(value) < threshold",
+        "base_margin": base_margin,
+        "average_probability": float(1 / (1 + np.exp(-expected_margin))),
+        "threshold_default": THRESHOLD,
+        "band_cutoffs": [float(np.quantile(probs, q)) for q in (0.2, 0.4, 0.6, 0.8)],
         "training_rows": int(len(frame)),
         "training_companies": int(frame["company_number"].nunique()),
         "track_record": {
+            "v2_accuracy": cv["v2"]["accuracy"]["mean"],
+            "baseline_accuracy": cv["baseline"]["accuracy"]["mean"],
             "v2_recall": cv["v2"]["recall"]["mean"],
             "v2_precision": cv["v2"]["precision"]["mean"],
             "v2_saving_per_customer_gbp": cv["v2"]["saving_per_customer_gbp"]["mean"],
             "v1_saving_per_customer_gbp": cv["v1"]["saving_per_customer_gbp"]["mean"],
             "v2_auc": cv["v2_auc"]["mean"],
-            "held_out_companies_per_fold": "about 46",
-            "evaluated_companies": 228,
+            "evaluated_companies": int(frame["company_number"].nunique()),
         },
-        "trees": [export_tree(est) for est in model.estimators_],
-        "check_rows": check_rows,
+        "trees": trees,
+        "check_rows": [
+            {"features": features.iloc[i].tolist(), "probability": float(probs[i])}
+            for i in range(0, len(frame), 75)
+        ],
     }
+    path.write_text(json.dumps(payload, separators=(",", ":")))
 
 
 def main() -> None:
@@ -461,7 +491,7 @@ def main() -> None:
             "THRESHOLD": THRESHOLD,
             "baseline": "always offer 60-day terms",
         },
-        "forest_settings": FOREST,
+        "xgboost_settings": XGB,
         "held_out_69_companies": held,
         "repeated_grouped_cv": cv,
         "drift": drift,
@@ -473,8 +503,8 @@ def main() -> None:
     draw_chart(held, cv, CHART_PATH)
     print(f"wrote {CHART_PATH}")
 
-    payload = export_model(frame, cv)
-    MODEL_PATH.write_text(json.dumps(payload, separators=(",", ":")))
+    final = fit_v2(frame)
+    export_model(final, frame, OUT_DIR / "v2_model.json", cv)
     print(f"wrote {MODEL_PATH}")
 
 
