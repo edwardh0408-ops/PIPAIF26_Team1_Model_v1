@@ -1,6 +1,6 @@
 # Model v2 against always offering 60-day terms
 
-v2 asks for upfront payment when the chance of bad debt is above one third. Bad debt means insolvency or compulsory strike-off; voluntary strike-off is not bad debt. Against the same money assumptions as v1 (£9,000 unpaid invoices; £4,500 lost when a healthy customer walks away), that threshold is break-even.
+v2 asks for upfront payment when the chance of bad debt is above one third. Bad debt means insolvency or compulsory strike-off; voluntary strike-off is not bad debt. A missed bad debt is costed at £9,000. A false alarm is costed at £4,500, which is 30% of £15,000 gross profit, the assumed share of healthy customers who walk away when asked to pay upfront. That ratio is why the cutoff is 1/3.
 
 ## What changed from v1
 
@@ -8,38 +8,63 @@ v2 asks for upfront payment when the chance of bad debt is above one third. Bad 
 |---|---|---|
 | Target | 4 classes of `final_outcome` | Binary bad debt |
 | Family | One decision tree, depth 12 | Gradient-boosted trees (XGBoost, 500 trees of depth 3) |
-| Features | Raw snapshot fields | 24 filing-behaviour signals + 9 figures from the filed accounts (PRD-10) |
+| Features | Raw snapshot fields | 24 filing signals, 9 accounts figures, 12 point-in-time signals |
+| Data | 747 snapshots, 228 companies | 28,638 snapshots, 8,978 companies (`data.zip` plus the local 10k zip) |
 | Validation | Random row split | Company-grouped: a company is never on both sides |
 | Decision | Upfront if predicted class ≠ active | Upfront if P(bad debt) ≥ 1/3 |
 
-The XGBoost settings are 500 trees, depth 3, learning rate 0.02, subsample and column sample 0.8, min child weight 3, seed 0. Features are logs of age and filing counts, clipped lateness, overdue accounts, director and charge signals, sector flags, jurisdiction, and accounts type.
+The XGBoost settings are 500 trees, depth 3, learning rate 0.02, subsample and column sample 0.8, min child weight 3, seed 0.
 
-**Accounts features (PRD-10).** From the iXBRL accounts filed at Companies House (756 of 853 accounts documents; 97 are PDF-only and skipped), we read net assets, current assets, net current assets, cash, employees and prior-year net assets. Each snapshot uses only the latest accounts **filed** on or before its date. Nine features: `has_financials`, signed-log net assets, negative net assets, signed-log net current assets, current ratio, signed-log cash, cash to current liabilities, change in net assets, and employees (capped at 50). 73.9% of snapshots have figures. The app reads them from the `company_accounts` table.
+**Accounts features.** Each snapshot uses only the latest accounts filed on or before its date. Nine features: `has_financials`, signed-log net assets, negative net assets, signed-log net current assets, current ratio, signed-log cash, cash to current liabilities, change in net assets, and employees (capped at 50). Missing values are 0.
+
+**Point-in-time features** (`extra_features.py`). Changes since the previous snapshot, changes between the last two accounts, insolvency or dissolution filings dated on or before the snapshot, directors already linked by that date to another company with such a filing, and a SIC failure rate fit on the training companies only. The current registered office is not used.
 
 ## Results
 
-On the same 69 held-out companies (230 snapshots) used for v1's company check: baseline saving is £0 (always offer terms). v1 saves **£920** per customer; v2 saves **£1467**. v1 caught 44 of 87 bad debts and raised 41 false alarms; v2 caught 61 and raised 47.
+Repeated company-grouped cross-validation (5 repeats × 5 folds, stratified on `final_outcome`) scores every company as unseen:
 
-Repeated company-grouped cross-validation (5 repeats × 5 folds, stratified on `final_outcome`) is the more reliable comparison. v1 saves **£800 ± 178** per customer; v2 saves **£1283 ± 108**. v2 recall is **68.6%**, precision **53.8%**, AUC **0.742**. About 46 companies are held out per fold; all 228 companies are evaluated over the repeats.
+| | Always offer terms | v1 | v2 |
+|---|---:|---:|---:|
+| Accuracy | 61.5% | 62.1% ± 0.3 | **61.8% ± 0.1** |
+| Recall | 0% | 35.9% | **76.4%** |
+| Precision | | 51.1% | **50.2%** |
+| Saving per snapshot | £0 | £649 ± 17 | **£1,337 ± 7** |
+| AUC | | | **0.714 ± 0.002** |
 
-Accuracy on companies never seen: 67.1% in 25 grouped folds and 68.3% on v1's 69 held-out companies (baseline 63.6% / 62.2%, v1 62.5% / 63.5%) at the money-saving 1/3 threshold. At a plain 50% cut-off, accuracy is 71.8% (folds) and 66.5% (held-out 69).
+One out-of-fold pass, rows true and columns predicted (`not bad debt`, `bad debt`):
 
-**Effect of the accounts data** (same splits, same threshold, same money): without it, v2 scored 64.3% / 66.5% accuracy, AUC 0.719, and saved £1158 ± 74 (folds) / £1154 (held-out). Adding it raises fold accuracy by 2.8 points, AUC to 0.742, and saving by £125 per customer (folds) and £313 (held-out). Depth 3 was chosen over depth 2 by cross-validation on the 159 training companies only. Full comparison: `compare_accounts.py`, `outputs/accounts_comparison.json`.
+```
+[[9274, 8332],
+ [2601, 8431]]
+```
+
+Accuracy there is 61.8%. Recall is 8,431 / 11,032 = 76.4%. Precision is 8,431 / 16,763 = 50.3%.
+
+On a fixed 30% company holdout (seed 42: 2,694 companies, 8,577 snapshots) v2 accuracy is 61.7% against a 61.2% baseline, recall 77.1%, precision 50.4%, AUC 0.710. It caught 2,565 bad debts, missed 760, and raised 2,529 false alarms. Cost falls from £29.9 million to £18.2 million, £1,365 per snapshot. Confusion matrix:
+
+```
+[[2723, 2529],
+ [760,  2565]]
+```
+
+v1 on that same holdout saves £595 per snapshot and catches 33.9% of bad debts. v2's accuracy is not higher than "always offer terms" in a way that matters. The saving comes from the catches, because a miss costs twice a false alarm.
+
+The accuracy-maximising cutoff on that holdout is about 0.45–0.50 (accuracy 67.2%, recall 41–53%) and saves less money. The one-in-three cutoff is the one to ship.
 
 ## How often to retrain
 
-Drift check by snapshot year, training only on earlier years:
+Drift check by snapshot year, training only on earlier years. Figures are saving per snapshot:
 
 | Year | Bad-debt rate | Frozen (≤2022-06-30) | Retrained | Retrained + recalibrated |
 |---|---:|---:|---:|---:|
-| 2023 | 41% | £2250 | £2250 | £2190 |
-| 2024 | 25% | £537 | £1041 | £1310 |
-| 2025 | 16% | £−681 | £492 | £756 |
+| 2023 | 42% | £1,669 | £1,669 | £1,676 |
+| 2024 | 36% | £1,028 | £1,134 | £1,197 |
+| 2025 | 23% | £−394 | £140 | £300 |
 
-A model frozen on 2021–22 stays useful into 2023, then weakens as the bad-debt rate falls. Retraining on all past years helps; shifting probabilities to the previous year's rate improves the saving further. Plan to retrain at least yearly, and recalibrate the threshold or scores when the rate of failure moves.
+A model frozen on 2021–22 is still useful in 2023 and weaker after that. Plan to retrain at least yearly, and recalibrate when the failure rate moves.
 
 ## Limits
 
-The panel is still 747 snapshots of 228 companies. Sector is mostly restaurants. The money figures assume £9,000 loss and a 30% walk-away of £15k gross profit; different terms change the break-even threshold. v2 does not name the kind of failure, and it will still flag some healthy customers.
+The bad-debt rate in this panel is 38.5% because failures were over-sampled. Public filings separate companies only to an AUC of about 0.71. At the shipped cutoff the model flags about 59% of snapshots. The pound costs are assumptions: the saving remains positive until roughly 61% of healthy flagged customers walk away.
 
-Accounts are fetched by `fetch_accounts.py` (run locally, not committed) and parsed by `parse_accounts.py` into `outputs/accounts_values.csv`. The fit is in `train_v2.py`. Numbers are in `outputs/v2_results.json`. The app loads `outputs/v2_model.json`.
+The fit is `train_v2.py` with `extra_features.py`. Numbers are in `outputs/v2_results.json`. The exported trees are `outputs/v2_model.json`. The app repo still runs the v1 tree and has to be updated before it serves this file.

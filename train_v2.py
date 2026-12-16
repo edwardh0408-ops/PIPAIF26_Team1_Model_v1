@@ -2,7 +2,7 @@
 
 v2 differs from v1 in four ways:
 - Target: binary bad_debt (insolvency or compulsory strike-off)
-- Family: gradient-boosted trees (XGBoost, 500 trees of depth 2; depth 3 since PRD-10) instead of one depth-12 tree.
+- Family: gradient-boosted trees (XGBoost, 500 trees of depth 3) instead of one depth-12 tree.
 - Features: engineered snapshot signals; company-grouped splits so a company is never on both sides
 - Decision: ask for upfront payment when P(bad debt) > 1/3
 
@@ -19,7 +19,9 @@ date is <= as_of_date. With slog(x) = sign(x) * log1p(|x|), CL = current_assets 
 - employees: min(employees, 50)
 Missing values -> 0.
 
-Exports outputs/v2_model.json: the fitted boosted trees as plain data, for the app.
+Twelve further point-in-time features are built in extra_features.py: year-to-year changes in lateness, warnings, directors and filings; changes between the last two accounts; insolvency or dissolution filings dated on or before the snapshot; directors already appointed to another company that had such a filing by that date; and the training companies' SIC failure rate. The current registered office is not used.
+
+Training reads data.zip and the local redflag-10k-data.zip (gitignored). Exports outputs/v2_model.json: the fitted boosted trees as plain data, for the app.
 
 Run: python train_v2.py
 """
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import json
 import math
+import zipfile
 from pathlib import Path
 
 import matplotlib
@@ -36,7 +39,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 from xgboost import XGBClassifier
 
@@ -51,6 +54,7 @@ from train_decision_tree_v1 import (
 )
 
 ROOT = Path(__file__).resolve().parent
+NEW_DATA_ZIP = ROOT / "redflag-10k-data.zip"
 OUT_DIR = ROOT / "outputs"
 V1_RESULTS = OUT_DIR / "v1_results.json"
 RESULTS_PATH = OUT_DIR / "v2_results.json"
@@ -213,14 +217,66 @@ def build_account_features(frame: pd.DataFrame, accounts: pd.DataFrame) -> pd.Da
     return pd.DataFrame(rows, columns=ACCOUNT_FEATURES, index=frame.index)
 
 
+def load_accounts() -> pd.DataFrame:
+    """Old parsed accounts plus the accounts shipped in the 10k zip.
+
+    Rows that appear in both files are identical. Keep one copy.
+    """
+    old = pd.read_csv(ACCOUNTS_CSV, dtype={"company_number": str, "transaction_id": str})
+    with zipfile.ZipFile(NEW_DATA_ZIP) as archive:
+        new = pd.read_csv(
+            archive.open("outputs/accounts_values.csv"),
+            dtype={"company_number": str, "transaction_id": str},
+        )
+    accounts = pd.concat([new, old], ignore_index=True)
+    return accounts.drop_duplicates(["company_number", "transaction_id"], keep="first")
+
+
+def load_combined_frame() -> pd.DataFrame:
+    """Snapshots from data.zip and redflag-10k-data.zip.
+
+    89 snapshots are in both files with the same values. Keep the 10k copy.
+    The 201 companies that exist only in data.zip stay in the fit.
+    """
+    new = load_frame(
+        NEW_DATA_ZIP, panel_name="training_panel.csv", cache_prefix="cache/"
+    )
+    old = load_frame(DATA_ZIP)
+    frame = pd.concat([new, old], ignore_index=True)
+    frame = frame.drop_duplicates(["company_number", "as_of_date"], keep="first")
+    return frame.reset_index(drop=True)
+
+
 def add_account_features(frame: pd.DataFrame) -> pd.DataFrame:
-    accounts = pd.read_csv(ACCOUNTS_CSV, dtype={"company_number": str, "transaction_id": str})
-    return pd.concat([frame, build_account_features(frame, accounts)], axis=1)
+    return pd.concat([frame, build_account_features(frame, load_accounts())], axis=1)
+
+
+def decision_confusion(bad, flag) -> dict:
+    """Confusion matrix at the upfront-payment threshold. Rows are the truth."""
+    bad = np.asarray(bad).astype(int)
+    flag = np.asarray(flag).astype(int)
+    matrix = confusion_matrix(bad, flag, labels=[0, 1])
+    return {
+        "threshold": THRESHOLD,
+        "labels": ["not_bad_debt", "bad_debt"],
+        "rows_are": "true class",
+        "columns_are": "predicted class",
+        "matrix": matrix.tolist(),
+        "accuracy": float(accuracy_score(bad, flag)),
+    }
 
 
 def build_features_v2a(d: pd.DataFrame) -> pd.DataFrame:
     """The 24 filing features followed by the 9 accounts features (FEATURES_V2A order)."""
     return pd.concat([build_features(d), d[ACCOUNT_FEATURES].astype(float)], axis=1)[FEATURES_V2A]
+
+
+def build_features_v2b(d: pd.DataFrame) -> pd.DataFrame:
+    """v2 features plus point-in-time history, peer, and SIC-rate features."""
+    from extra_features import EXTRA_FEATURES
+
+    base = build_features_v2a(d)
+    return pd.concat([base, d[EXTRA_FEATURES].astype(float)], axis=1)
 
 
 def money(bad, flag) -> dict:
@@ -263,15 +319,35 @@ def v1_flags(model, rows: pd.DataFrame) -> np.ndarray:
     return model.predict(rows[NUMERIC + CATEGORICAL]) != "active"
 
 
-def fit_v2(train: pd.DataFrame) -> XGBClassifier:
-    return XGBClassifier(**XGB_V2A).fit(build_features_v2a(train), train["bad_debt"])
+class BadDebtModel:
+    """XGBoost plus a SIC failure rate fit on the training companies only."""
+
+    def fit(self, train: pd.DataFrame) -> "BadDebtModel":
+        from extra_features import assign_sic_rate, sic_failure_map
+
+        self.sic_rate, self.sic_default = sic_failure_map(train)
+        train = assign_sic_rate(train, self.sic_rate, self.sic_default)
+        self.booster = XGBClassifier(**XGB_V2A).fit(
+            build_features_v2b(train), train["bad_debt"]
+        )
+        return self
+
+    def predict_proba(self, rows: pd.DataFrame) -> np.ndarray:
+        from extra_features import assign_sic_rate
+
+        rows = assign_sic_rate(rows, self.sic_rate, self.sic_default)
+        return self.booster.predict_proba(build_features_v2b(rows))[:, 1]
 
 
-def v2_proba(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
-    return model.predict_proba(build_features_v2a(rows))[:, 1]
+def fit_v2(train: pd.DataFrame) -> BadDebtModel:
+    return BadDebtModel().fit(train)
 
 
-def v2_flags(model: XGBClassifier, rows: pd.DataFrame) -> np.ndarray:
+def v2_proba(model: BadDebtModel, rows: pd.DataFrame) -> np.ndarray:
+    return model.predict_proba(rows)
+
+
+def v2_flags(model: BadDebtModel, rows: pd.DataFrame) -> np.ndarray:
     return v2_proba(model, rows) >= THRESHOLD
 
 
@@ -307,6 +383,7 @@ def held_out_69(frame: pd.DataFrame) -> dict:
         "v1": money(bad, flag_v1),
         "v2": money(bad, flag_v2),
         "v2_auc": float(roc_auc_score(bad, proba_v2)),
+        "v2_confusion": decision_confusion(bad, flag_v2),
     }
 
 
@@ -329,6 +406,8 @@ def repeated_grouped_cv(frame: pd.DataFrame) -> dict:
     v1_runs: list[dict] = []
     v2_runs: list[dict] = []
     auc_runs: list[float] = []
+    oof_confusion = None
+    oof_proba = None
 
     for repeat in range(5):
         sgkf = StratifiedGroupKFold(
@@ -350,6 +429,9 @@ def repeated_grouped_cv(frame: pd.DataFrame) -> dict:
         v1_runs.append(money(bad_all, flag_v1))
         v2_runs.append(money(bad_all, flag_v2))
         auc_runs.append(float(roc_auc_score(bad_all, proba_v2)))
+        if repeat == 0:
+            oof_confusion = decision_confusion(bad_all, flag_v2)
+            oof_proba = proba_v2.copy()
 
     def summarise(runs: list[dict]) -> dict:
         return {metric: mean_sd([run[metric] for run in runs]) for metric in metrics}
@@ -363,6 +445,46 @@ def repeated_grouped_cv(frame: pd.DataFrame) -> dict:
         "v1": summarise(v1_runs),
         "v2": summarise(v2_runs),
         "v2_auc": mean_sd(auc_runs),
+        "v2_oof_confusion_repeat_0": oof_confusion,
+        "v2_oof_proba_repeat_0": oof_proba,
+    }
+
+
+def confident_band(y, proba) -> dict:
+    """Widest rule that stays near 80% accuracy when the score is sure."""
+    y = np.asarray(y).astype(int)
+    proba = np.asarray(proba, dtype=float)
+    best = None
+    for low in np.round(np.arange(0.10, 0.36, 0.05), 2):
+        for high in np.round(np.arange(0.55, 0.86, 0.05), 2):
+            decide = (proba <= low) | (proba >= high)
+            coverage = float(decide.mean())
+            if coverage < 0.10:
+                continue
+            pred = (proba[decide] >= high).astype(int)
+            truth = y[decide]
+            accuracy = float(np.mean(pred == truth))
+            caught = int(((pred == 1) & (truth == 1)).sum())
+            missed = int(((pred == 0) & (truth == 1)).sum())
+            false_alarms = int(((pred == 1) & (truth == 0)).sum())
+            recall = caught / max(caught + missed, 1)
+            precision = caught / max(caught + false_alarms, 1)
+            if accuracy < 0.80 or recall < 0.60:
+                continue
+            row = (coverage, accuracy, float(low), float(high), precision, recall)
+            if best is None or row > best:
+                best = row
+    if best is None:
+        return {}
+    coverage, accuracy, low, high, precision, recall = best
+    return {
+        "predict_not_bad_debt_when_below": low,
+        "predict_bad_debt_when_at_least": high,
+        "otherwise": "do not auto-decide",
+        "coverage": coverage,
+        "accuracy": accuracy,
+        "precision": precision,
+        "recall": recall,
     }
 
 
@@ -433,7 +555,11 @@ def draw_chart(held_out: dict, cv: dict, path: Path) -> None:
     width = 0.35
     fig, ax = plt.subplots(figsize=(7, 3.6))
     bars_held = ax.bar(
-        x - width / 2, held, width, color="#9aa0a6", label="Held-out 69 companies"
+        x - width / 2,
+        held,
+        width,
+        color="#9aa0a6",
+        label=f"Held-out {held_out['test_companies']} companies",
     )
     bars_cv = ax.bar(
         x + width / 2,
@@ -473,7 +599,9 @@ def draw_chart(held_out: dict, cv: dict, path: Path) -> None:
     plt.close(fig)
 
 
-def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict) -> None:
+def export_model(
+    model: BadDebtModel, frame: pd.DataFrame, path: Path, cv: dict, band: dict | None = None
+) -> None:
     """Write the boosted trees as plain arrays for the app.
 
     Each tree: feature index per node (-1 = leaf), threshold, left, right, and value.
@@ -482,7 +610,7 @@ def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict
     average of its children, so the app can credit each split to its feature.
     Probability = sigmoid(base_margin + sum of the leaf values reached).
     """
-    booster = model.get_booster()
+    booster = model.booster.get_booster()
     raw = json.loads(booster.save_raw("json").decode())
     base_score = float(raw["learner"]["learner_model_param"]["base_score"].strip("[]"))
     base_margin = float(np.log(base_score / (1 - base_score)))
@@ -511,18 +639,24 @@ def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict
                 "value": value,
             }
         )
-    features = build_features_v2a(frame)
-    probs = model.predict_proba(features)[:, 1]
+    from extra_features import assign_sic_rate
+
+    scored = model.predict_proba(frame)
+    features = build_features_v2b(assign_sic_rate(frame, model.sic_rate, model.sic_default))
+    probs = scored
     expected_margin = base_margin + sum(t["value"][0] for t in trees)
     payload = {
         "model": "RedFlag v2 gradient-boosted trees (XGBoost)",
         "kind": "boosted",
         "target": "chance the company ends in insolvency or compulsory strike-off",
-        "features": FEATURES_V2A,
+        "features": list(features.columns),
+        "sic_failure_rate": model.sic_rate,
+        "sic_failure_rate_default": model.sic_default,
         "split_rule": "go left when float32(value) < threshold",
         "base_margin": base_margin,
         "average_probability": float(1 / (1 + np.exp(-expected_margin))),
         "threshold_default": THRESHOLD,
+        "confident_decision": band or {},
         "band_cutoffs": [float(np.quantile(probs, q)) for q in (0.2, 0.4, 0.6, 0.8)],
         "training_rows": int(len(frame)),
         "training_companies": int(frame["company_number"].nunique()),
@@ -546,23 +680,39 @@ def export_model(model: XGBClassifier, frame: pd.DataFrame, path: Path, cv: dict
 
 
 def main() -> None:
-    frame = add_account_features(load_frame(DATA_ZIP).reset_index(drop=True))
+    from extra_features import add_point_in_time_features
+
+    frame = add_point_in_time_features(add_account_features(load_combined_frame()))
     frame["bad_debt"] = (
         frame["final_outcome"].isin({"insolvency", "compulsory_strike_off"}).astype(int)
+    )
+    print(
+        f"Combined panel: {len(frame)} snapshots, "
+        f"{frame['company_number'].nunique()} companies, "
+        f"bad-debt rate {frame['bad_debt'].mean():.1%}"
     )
 
     held = held_out_69(frame)
     print(
-        f"Held-out 69 companies: v1 £{held['v1']['saving_per_customer_gbp']:.0f}, "
-        f"v2 £{held['v2']['saving_per_customer_gbp']:.0f}"
+        f"Held-out {held['test_companies']} companies: "
+        f"v2 accuracy {held['v2']['accuracy']:.1%}, "
+        f"confusion {held['v2_confusion']['matrix']}"
     )
 
     cv = repeated_grouped_cv(frame)
+    oof_proba = cv.pop("v2_oof_proba_repeat_0")
+    band = confident_band(frame["bad_debt"].to_numpy(), oof_proba)
+    oof = cv["v2_oof_confusion_repeat_0"]
+    if band:
+        print(
+            f"Confident decisions outside {band['predict_not_bad_debt_when_below']:.2f}"
+            f"–{band['predict_bad_debt_when_at_least']:.2f}: "
+            f"coverage {band['coverage']:.1%}, accuracy {band['accuracy']:.1%}, "
+            f"precision {band['precision']:.1%}, recall {band['recall']:.1%}"
+        )
     print(
-        f"Repeated grouped CV: v1 £{cv['v1']['saving_per_customer_gbp']['mean']:.0f} "
-        f"± {cv['v1']['saving_per_customer_gbp']['sd']:.0f}, "
-        f"v2 £{cv['v2']['saving_per_customer_gbp']['mean']:.0f} "
-        f"± {cv['v2']['saving_per_customer_gbp']['sd']:.0f}"
+        f"Repeated grouped CV accuracy {cv['v2']['accuracy']['mean']:.1%}. "
+        f"Out-of-fold confusion {oof['matrix']}, accuracy {oof['accuracy']:.1%}"
     )
 
     drift = drift_check(frame)
@@ -581,10 +731,17 @@ def main() -> None:
             "THRESHOLD": THRESHOLD,
             "baseline": "always offer 60-day terms",
         },
-        "xgboost_settings": XGB,
+        "data": {
+            "sources": ["data.zip", "redflag-10k-data.zip"],
+            "snapshots": int(len(frame)),
+            "companies": int(frame["company_number"].nunique()),
+            "bad_debt_rate": float(frame["bad_debt"].mean()),
+        },
+        "xgboost_settings": XGB_V2A,
         "held_out_69_companies": held,
         "repeated_grouped_cv": cv,
         "drift": drift,
+        "confident_decision": band,
     }
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_PATH.write_text(json.dumps(results, indent=2))
@@ -594,7 +751,7 @@ def main() -> None:
     print(f"wrote {CHART_PATH}")
 
     final = fit_v2(frame)
-    export_model(final, frame, OUT_DIR / "v2_model.json", cv)
+    export_model(final, frame, OUT_DIR / "v2_model.json", cv, band)
     print(f"wrote {MODEL_PATH}")
 
 

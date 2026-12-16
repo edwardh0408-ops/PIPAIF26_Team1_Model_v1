@@ -97,13 +97,17 @@ SIC_NAME = {
 }
 
 
-def load_frame(zip_path: Path) -> pd.DataFrame:
+def load_frame(
+    zip_path: Path,
+    panel_name: str = "data/training_panel.csv",
+    cache_prefix: str = "data/cache/",
+) -> pd.DataFrame:
     profiles: dict[str, dict] = {}
     with zipfile.ZipFile(zip_path) as archive:
-        with archive.open("data/training_panel.csv") as handle:
+        with archive.open(panel_name) as handle:
             panel = pd.read_csv(handle)
         for name in archive.namelist():
-            if not name.startswith("data/cache/") or not name.endswith(".json"):
+            if not name.startswith(cache_prefix) or not name.endswith(".json"):
                 continue
             payload = json.loads(archive.read(name))
             profiles[str(payload["company_number"])] = payload["profile"]
